@@ -23,6 +23,7 @@ import {
   isBaseAuthenticatedTool,
   isBaseTool,
   LlmAgent,
+  type MCPConnectionParams,
   type McpHeaderProvider,
   type McpRequireConfirmation,
   MCPSessionManager,
@@ -39,7 +40,11 @@ import {
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import type {CallToolResult, Tool} from '@modelcontextprotocol/sdk/types.js';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {context, propagation, ROOT_CONTEXT, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {W3CTraceContextPropagator} from '@opentelemetry/core';
+import {BasicTracerProvider} from '@opentelemetry/sdk-trace-base';
+import {afterAll, afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_confirmation_llm_request_processor.js';
 import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 // The logger singleton is internal (not part of the public API), so it is
@@ -1142,15 +1147,16 @@ describe('MCPTool', () => {
     callResult: CallToolResult = {
       content: [{type: 'text', text: 'ok'}],
     },
+    connectionParams: MCPConnectionParams = {
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://localhost:8788/mcp',
+    },
   ) {
     const sessionClient = new Client({name: 'test-client', version: '1.0.0'});
     const callTool = vi
       .spyOn(sessionClient, 'callTool')
       .mockResolvedValue(callResult);
-    const sessionManager = new MCPSessionManager({
-      type: 'StreamableHTTPConnectionParams',
-      url: 'http://localhost:8788/mcp',
-    });
+    const sessionManager = new MCPSessionManager(connectionParams);
     const createSessionSpy = vi
       .spyOn(sessionManager, 'createSession')
       .mockResolvedValue(sessionClient);
@@ -1583,6 +1589,103 @@ describe('MCPTool', () => {
         badApiKeyTool.runAsync({args: {}, toolContext}),
       ).rejects.toThrow(InputValidationError);
       expect(createSessionSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('trace context propagation', () => {
+    const stdioToolDef: Tool = {
+      name: 'stdioEcho',
+      description: 'Echoes text over stdio.',
+      inputSchema: {
+        type: 'object',
+        properties: {text: {type: 'string'}},
+      },
+    };
+    const stdioParams: MCPConnectionParams = {
+      type: 'StdioConnectionParams',
+      serverParams: {command: 'test'},
+    };
+
+    let contextManager: AsyncLocalStorageContextManager;
+    let tracerProvider: BasicTracerProvider;
+
+    beforeAll(() => {
+      trace.disable();
+      context.disable();
+      propagation.disable();
+      contextManager = new AsyncLocalStorageContextManager().enable();
+      tracerProvider = new BasicTracerProvider();
+      context.setGlobalContextManager(contextManager);
+      trace.setGlobalTracerProvider(tracerProvider);
+      propagation.setGlobalPropagator(new W3CTraceContextPropagator());
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    afterAll(async () => {
+      await tracerProvider.shutdown();
+      propagation.disable();
+      trace.disable();
+      context.disable();
+      contextManager.disable();
+    });
+
+    it('injects _meta traceparent into session.callTool params inside an active span over stdio', async () => {
+      const {callTool, sessionManager} = createMcpToolHarness(
+        undefined,
+        stdioParams,
+      );
+      const tool = new McpTool(stdioToolDef, sessionManager);
+
+      const expectedTraceparent = await trace
+        .getTracer('test')
+        .startActiveSpan('mcp-caller', async (span) => {
+          try {
+            await tool.runAsync({
+              args: {text: 'hello'},
+              toolContext: createMcpToolContext(),
+            });
+            const {traceId, spanId} = span.spanContext();
+            return `00-${traceId}-${spanId}-01`;
+          } finally {
+            span.end();
+          }
+        });
+
+      expect(callTool).toHaveBeenCalledWith(
+        {
+          name: 'stdioEcho',
+          arguments: {text: 'hello'},
+          _meta: {traceparent: expectedTraceparent},
+        },
+        undefined,
+        {},
+      );
+    });
+
+    it('omits _meta from session.callTool params when no trace context is active', async () => {
+      const {callTool, sessionManager} = createMcpToolHarness(
+        undefined,
+        stdioParams,
+      );
+      const tool = new McpTool(stdioToolDef, sessionManager);
+
+      await context.with(ROOT_CONTEXT, () =>
+        tool.runAsync({
+          args: {text: 'hello'},
+          toolContext: createMcpToolContext(),
+        }),
+      );
+
+      expect(callTool).toHaveBeenCalledTimes(1);
+      const sentParams = callTool.mock.calls[0][0];
+      expect(sentParams).toEqual({
+        name: 'stdioEcho',
+        arguments: {text: 'hello'},
+      });
+      expect(Object.hasOwn(sentParams, '_meta')).toBe(false);
     });
   });
 });

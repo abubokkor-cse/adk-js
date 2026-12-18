@@ -10,7 +10,10 @@ import type {StdioServerParameters} from '@modelcontextprotocol/sdk/client/stdio
 import type {StreamableHTTPClientTransportOptions} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type {RequestOptions} from '@modelcontextprotocol/sdk/shared/protocol.js';
 
-import {instrumentMcpFetch} from '../../telemetry/api/instrumentation.js';
+import {
+  instrumentMcpFetch,
+  propagateTraceContext,
+} from '../../telemetry/api/instrumentation.js';
 import {
   headerEntries,
   HeadersInput,
@@ -105,6 +108,16 @@ export interface SseConnectionParams {
   headers?: Record<string, unknown>;
   timeout?: number;
   sseReadTimeout?: number;
+  /**
+   * Transport options passed to `SSEClientTransport`.
+   *
+   * Prefer `transportOptions.fetch` over `eventSourceInit.fetch` for custom
+   * fetch hooks: `SSEClientTransport` prefers `eventSourceInit.fetch` for the
+   * initial SSE `GET` request, and `eventSourceInit.fetch` uses
+   * `eventsource`'s narrower `FetchLike` signature rather than standard
+   * `Response`, bypassing ADK's `fetch` trace context propagation and MCP HTTP
+   * telemetry wrapper.
+   */
   transportOptions?: SSEClientTransportOptions;
 }
 
@@ -172,13 +185,19 @@ function buildTransportOptions(
         overlayHeaders(callerHeaders, extraHeaders),
       ),
     },
-    fetch: instrumentMcpFetch(transportOptions?.fetch),
+    fetch: propagateTraceContext(instrumentMcpFetch(transportOptions?.fetch)),
   };
 }
 
 /**
  * Builds the options for an SSE transport, with `extraHeaders` and the ADK
  * tracking headers merged into `requestInit.headers`.
+ *
+ * Wraps `transportOptions.fetch` with trace context propagation outside
+ * `instrumentMcpFetch`. Note that `SSEClientTransport` prefers
+ * `eventSourceInit.fetch` over `fetch` for the initial SSE `GET` request (using
+ * `eventsource`'s narrower `FetchLike` signature rather than standard
+ * `Response`), so callers should prefer `transportOptions.fetch`.
  */
 function buildSseTransportOptions(
   params: SseConnectionParams,
@@ -197,7 +216,7 @@ function buildSseTransportOptions(
         overlayHeaders(callerHeaders, extraHeaders),
       ),
     },
-    fetch: instrumentMcpFetch(transportOptions?.fetch),
+    fetch: propagateTraceContext(instrumentMcpFetch(transportOptions?.fetch)),
   };
 }
 

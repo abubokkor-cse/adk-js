@@ -16,12 +16,14 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
+import {injectTraceContext} from '../../telemetry/api/instrumentation.js';
 import {base64Encode} from '../../utils/env_aware_utils.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
   assertSafeHeaderName,
   mergeHeadersCaseInsensitive,
 } from '../../utils/http_header_utils.js';
+import {isPlainObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {
   BaseAuthenticatedTool,
@@ -323,10 +325,14 @@ export class McpTool extends BaseAuthenticatedTool {
     const session = await this.mcpSessionManager.createSession(headers);
 
     try {
-      const callRequest: CallToolRequest = {} as CallToolRequest;
-      callRequest.params = {name: this.originalName, arguments: args};
+      const traceContext = injectTraceContext();
+      const callParams: CallToolRequest['params'] = {
+        name: this.originalName,
+        arguments: args,
+        ...(traceContext ? {_meta: traceContext} : {}),
+      };
       const result = await session.callTool(
-        callRequest.params,
+        callParams,
         undefined,
         this.mcpSessionManager.getRequestOptions(toolContext.abortSignal),
       );
@@ -334,6 +340,15 @@ export class McpTool extends BaseAuthenticatedTool {
     } finally {
       await this.mcpSessionManager.closeSession(session);
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'isError') &&
+      response['isError'] === true
+      ? 'MCP_TOOL_ERROR'
+      : undefined;
   }
 }
 
