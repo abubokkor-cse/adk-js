@@ -977,4 +977,129 @@ describe('LlmAgent live transcription events', () => {
       },
     ]);
   });
+
+  it('forwards partial on live transcription events and persists only non-partial events', async () => {
+    const sessionService = new InMemorySessionService();
+    await sessionService.createSession({
+      appName: APP_NAME,
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+    });
+    const partialInput = {text: 'What', finished: false};
+    const finalInput = {text: 'What is the weather?', finished: true};
+    const partialOutput = {text: 'It is', finished: false};
+    const finalOutput = {text: 'It is sunny.', finished: true};
+    const runner = new Runner({
+      appName: APP_NAME,
+      agent: new LlmAgent({
+        name: AGENT_NAME,
+        model: new ScriptedLiveLlm({
+          initialResponses: [
+            {inputTranscription: partialInput, partial: true},
+            {inputTranscription: finalInput, partial: false},
+            {outputTranscription: partialOutput, partial: true},
+            {outputTranscription: finalOutput, partial: false},
+            {turnComplete: true},
+          ],
+        }),
+      }),
+      sessionService,
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    liveRequestQueue.close();
+
+    const events: Event[] = [];
+    for await (const event of runner.runLive({
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+      liveRequestQueue,
+    })) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(5);
+    expect(
+      events.map((event) => ({
+        author: event.author,
+        partial: event.partial,
+        inputTranscription: event.inputTranscription,
+        outputTranscription: event.outputTranscription,
+        turnComplete: event.turnComplete,
+      })),
+    ).toEqual([
+      {
+        author: 'user',
+        partial: true,
+        inputTranscription: partialInput,
+        outputTranscription: undefined,
+        turnComplete: undefined,
+      },
+      {
+        author: 'user',
+        partial: false,
+        inputTranscription: finalInput,
+        outputTranscription: undefined,
+        turnComplete: undefined,
+      },
+      {
+        author: AGENT_NAME,
+        partial: true,
+        inputTranscription: undefined,
+        outputTranscription: partialOutput,
+        turnComplete: undefined,
+      },
+      {
+        author: AGENT_NAME,
+        partial: false,
+        inputTranscription: undefined,
+        outputTranscription: finalOutput,
+        turnComplete: undefined,
+      },
+      {
+        author: AGENT_NAME,
+        partial: undefined,
+        inputTranscription: undefined,
+        outputTranscription: undefined,
+        turnComplete: true,
+      },
+    ]);
+
+    const session = await sessionService.getSession({
+      appName: APP_NAME,
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+    });
+    expect(session?.events).toHaveLength(3);
+    expect(
+      session?.events.map((event) => ({
+        author: event.author,
+        partial: event.partial,
+        inputTranscription: event.inputTranscription,
+        outputTranscription: event.outputTranscription,
+        turnComplete: event.turnComplete,
+      })),
+    ).toEqual([
+      {
+        author: 'user',
+        partial: false,
+        inputTranscription: finalInput,
+        outputTranscription: undefined,
+        turnComplete: undefined,
+      },
+      {
+        author: AGENT_NAME,
+        partial: false,
+        inputTranscription: undefined,
+        outputTranscription: finalOutput,
+        turnComplete: undefined,
+      },
+      {
+        author: AGENT_NAME,
+        partial: undefined,
+        inputTranscription: undefined,
+        outputTranscription: undefined,
+        turnComplete: true,
+      },
+    ]);
+  });
 });

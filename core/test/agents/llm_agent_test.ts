@@ -10800,6 +10800,56 @@ describe('LlmAgent grounding metadata propagation', () => {
     expect(ctx.canonicalToolsCache).toHaveLength(1);
   });
 
+  it('attaches groundingMetadata across SSE streaming chunks when canonicalToolsCache lazily resolves a propagating tool', async () => {
+    const propagatingTool = createPropagatingAgentTool();
+    const getToolsSpy = vi.fn(async () => [propagatingTool]);
+    const agent = new TestLlmAgent({
+      name: 'lazyPropagatingAgent',
+      model: new StreamingMockLlm([
+        {content: {role: 'model', parts: [{text: 'c1'}]}, partial: true},
+        {content: {role: 'model', parts: [{text: 'c2'}]}, partial: true},
+        {content: {role: 'model', parts: [{text: 'c1c2'}]}, partial: false},
+      ]),
+      tools: [
+        new (class extends BaseToolset {
+          override getTools = getToolsSpy;
+        })([]),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-lazy-propagating',
+      agent,
+      session: createSession({
+        id: 'sess-lazy-propagating',
+        appName: 'cacheApp',
+        state: {'temp:_adk_grounding_metadata': sampleGroundingMetadata},
+      }),
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(ctx.canonicalToolsCache).toBeUndefined();
+
+    const responses: LlmResponse[] = [];
+    for await (const response of agent.testCallLlmAsync(
+      ctx,
+      {contents: [], liveConnectConfig: {}, toolsDict: Object.create(null)},
+      createEvent({
+        invocationId: 'inv-lazy-propagating',
+        author: 'lazyPropagatingAgent',
+      }),
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(3);
+    expect(getToolsSpy).toHaveBeenCalledTimes(1);
+    expect(ctx.canonicalToolsCache).toEqual([propagatingTool]);
+    for (const response of responses) {
+      expect(response.groundingMetadata).toEqual(sampleGroundingMetadata);
+    }
+  });
+
   it('resets canonicalToolsCache between steps and isolates caches across transferred sub-agents', async () => {
     const parentCaches: Array<string[] | undefined> = [];
     let childCache: string[] | undefined;

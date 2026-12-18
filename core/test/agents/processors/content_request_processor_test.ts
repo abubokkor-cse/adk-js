@@ -1641,4 +1641,76 @@ describe('ContentRequestProcessor', () => {
       expect(contents).toEqual([{role: 'user', parts: [{text: 'Keep me'}]}]);
     });
   });
+
+  it('anchors current turn on the latest visible branch event when includeContents is none in multi-branch history', async () => {
+    const agent = new LlmAgent({
+      name: 'currentAgent',
+      model: 'gemini-flash-latest',
+      includeContents: 'none',
+    });
+    const session = createSession({
+      id: 'sess-multi-branch',
+      appName: 'test-app',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          branch: 'root',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [{text: 'First user message'}],
+          },
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          branch: 'root.parentAgent',
+          author: 'siblingAgent',
+          content: {
+            role: 'model',
+            parts: [{text: 'Sibling agent response'}],
+          },
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          branch: 'root.uncleAgent',
+          author: 'cousinAgent',
+          content: {
+            role: 'model',
+            parts: [{text: 'Cousin agent response'}],
+          },
+        }),
+      ],
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'root.parentAgent',
+      agent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+    const llmRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      // intentionally empty
+    }
+
+    expect(llmRequest.contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[siblingAgent] said: Sibling agent response'},
+        ],
+      },
+    ]);
+  });
 });

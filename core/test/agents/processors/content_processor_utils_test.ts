@@ -6,7 +6,7 @@
 
 import {CompactedEvent, createEvent, createEventActions} from '@google/adk';
 import {Content, Language, Outcome, Part} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   getContents,
   getCurrentTurnContents,
@@ -14,6 +14,7 @@ import {
   removeClientFunctionCallId,
 } from '../../../src/agents/processors/content_processor_utils.js';
 import {createCompactedEvent} from '../../../src/events/compacted_event.js';
+import {logger} from '../../../src/utils/logger.js';
 
 describe('getContents', () => {
   it('should handle object responses in convertForeignEvent', () => {
@@ -375,6 +376,77 @@ describe('getContents', () => {
     expect(() => getContents([e0, e1, e2], 'my_agent')).toThrowError(
       'No function call event found for function responses ids: id2',
     );
+  });
+
+  describe('unmatched function response debug logging', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('logs missing response ids and event metadata at debug level without raw payloads before throwing', () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const userEvent = createEvent({
+        id: 'evt-user',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: 'secret-user-message'}],
+        },
+      });
+      const callEvent = createEvent({
+        id: 'evt-call',
+        author: 'currentAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'lookupItem',
+                id: 'call-1',
+                args: {secretArg: 'secret-arg-value'},
+              },
+            },
+          ],
+        },
+      });
+      const responseEvent = createEvent({
+        id: 'evt-resp',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'lookupItem',
+                id: 'resp-missing',
+                response: {secretResult: 'secret-result-value'},
+              },
+            },
+          ],
+        },
+      });
+
+      expect(() =>
+        getContents([userEvent, callEvent, responseEvent], 'currentAgent'),
+      ).toThrowError(
+        'No function call event found for function responses ids: resp-missing',
+      );
+
+      expect(debugSpy).toHaveBeenCalledTimes(1);
+      const [loggedMessage] = debugSpy.mock.calls[0] ?? [];
+      expect(typeof loggedMessage).toBe('string');
+      expect(loggedMessage).toContain(
+        'No function call event found for function responses ids: resp-missing',
+      );
+      expect(loggedMessage).toContain('eventCount=3');
+      expect(loggedMessage).toContain('evt-user');
+      expect(loggedMessage).toContain('evt-call');
+      expect(loggedMessage).toContain('evt-resp');
+      const serializedCalls = JSON.stringify(debugSpy.mock.calls);
+      expect(serializedCalls).not.toContain('secret-user-message');
+      expect(serializedCalls).not.toContain('secret-arg-value');
+      expect(serializedCalls).not.toContain('secret-result-value');
+    });
   });
 
   it('should throw subset error when response is for an id from a call event, but contains other unexpected ids', () => {
